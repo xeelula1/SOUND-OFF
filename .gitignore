@@ -1,0 +1,28 @@
+# Entornos virtuales y caché Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Artefactos de compilación y accesos directos locales de Windows
+build/
+dist/
+*.lnk
+
+# Variables de entorno, secretos y bases de datos (Zero-Leak XEEL V4)
+.env
+.env.*
+*.db
+*.sqlite
+*.sqlite3
+*.pfx
+*.p12
+*.key
+
+# Temporales de audio y exportación
+xeel_clean_*
+xeel_master_*
+.xeel_export_*
+*.tmp
+*.log

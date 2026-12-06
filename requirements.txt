@@ -1,0 +1,19 @@
+# Dependencias Congeladas — Arquitectura XEEL V4
+# Módulo 1 (audio_engine.py)
+noisereduce==3.0.3
+soundfile==0.14.0
+numpy==2.5.4
+scipy==1.18.1
+av==19.0.2
+tqdm==4.70.1
+joblib==1.6.0
+
+# Módulo 2 (audio_player.py)
+pygame==2.6.1
+
+# Módulo 3 (ui_app.py)
+customtkinter==6.0.0
+darkdetect==0.8.0
+
+# Módulo 4 (build_app.py - Empaquetado .exe)
+pyinstaller==6.22.3
