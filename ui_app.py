@@ -1,14 +1,13 @@
 """
-Módulo 3 (ui_app.py): Ventana Principal (CustomTkinter) — Arquitectura XEEL V4.
+Módulo 3 (ui_app.py): Ventana Principal (CustomTkinter) — Arquitectura XEEL V4 (MAX-TAC Hardened).
 
 Responsabilidad:
-- Interfaz gráfica 100% local en modo oscuro (600x460, no redimensionable).
-- Soporte multiformato de entrada y salida (.mp3, .m4a, .wav, .flac, .ogg).
+- Interfaz gráfica 100% local en modo oscuro (600x460, no redimensionable) con orden de carga
+  de DLLs endurecido (SetDllDirectoryW) y protección anti-reparse points.
+- Sanitización de controles Unicode BiDi / caracteres invisibles en etiquetas y diálogos.
 - Máquina de estados estricta y coherente (IDLE, FILE_SELECTED, PROCESSING, READY).
 - Ejecución de limpieza de ruido en hilo secundario (threading.Thread + queue.Queue)
-  sin bloquear la UI y con descarte limpio si la ventana se cierra en pleno procesamiento.
-- Preescucha integrada con reloj en vivo (actualización cada 200ms con self.after)
-  y exportación limpia con protocolo de cierre seguro (WM_DELETE_WINDOW).
+  con cierre cooperativo sincronizado (shutdown_engine) sin residuos en %TEMP%.
 """
 
 from __future__ import annotations
@@ -16,8 +15,10 @@ from __future__ import annotations
 import io
 import os
 import queue
+import stat
 import sys
 import threading
+import unicodedata
 from pathlib import Path
 from tkinter import filedialog, messagebox
 from typing import Literal
@@ -46,6 +47,17 @@ def _ensure_gui_stdio() -> None:
         sys.stderr = _NullStdStream()
 
 
+def _harden_windows_dll_search_order() -> None:
+    """Elimina el directorio de trabajo actual (CWD) del orden clásico de búsqueda LoadLibrary."""
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+
+            ctypes.windll.kernel32.SetDllDirectoryW("")
+        except Exception:
+            pass
+
+
 def _set_windows_app_user_model_id() -> None:
     """Asigna un AppUserModelID propio en Windows para mostrar el icono personalizado en la barra de tareas."""
     if sys.platform.startswith("win"):
@@ -57,8 +69,31 @@ def _set_windows_app_user_model_id() -> None:
             pass
 
 
+def _is_reparse_dir_or_file(path_obj: Path) -> bool:
+    """Comprueba ausencia de enlaces simbólicos y NTFS Directory Junctions."""
+    try:
+        if path_obj.is_symlink():
+            return True
+        if hasattr(path_obj, "is_junction") and path_obj.is_junction():
+            return True
+        st = os.lstat(path_obj)
+        if getattr(st, "st_reparse_tag", 0) != 0:
+            return True
+        return bool(getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+    except OSError:
+        return True
+
+
+def _sanitize_ui_text(text: str, max_len: int = 64) -> str:
+    """Filtra caracteres de control y bidireccionales Unicode (RLO/BiDi) y acota longitud en UI."""
+    cleaned = "".join(ch for ch in text if unicodedata.category(ch) not in ("Cc", "Cf")).strip()
+    if len(cleaned) > max_len:
+        return f"{cleaned[: max_len - 1]}…"
+    return cleaned
+
+
 def _resolve_app_icon_path() -> Path | None:
-    """Localiza assets/app_icon.ico tanto en ejecución local como congelada (sys._MEIPASS)."""
+    """Localiza assets/app_icon.ico de forma segura en ejecución local o congelada."""
     candidates: list[Path] = []
     if getattr(sys, "frozen", False):
         meipass = getattr(sys, "_MEIPASS", None)
@@ -68,7 +103,7 @@ def _resolve_app_icon_path() -> Path | None:
 
     for icon_path in candidates:
         try:
-            if icon_path.exists() and icon_path.is_file() and not icon_path.is_symlink():
+            if icon_path.exists() and icon_path.is_file() and not _is_reparse_dir_or_file(icon_path):
                 return icon_path
         except OSError:
             continue
@@ -76,17 +111,14 @@ def _resolve_app_icon_path() -> Path | None:
 
 
 _ensure_gui_stdio()
+_harden_windows_dll_search_order()
 _set_windows_app_user_model_id()
 
 _DLL_DIR_HANDLES: list[object] = []
 
 
 def _configure_frozen_meipass_env() -> None:
-    """
-    Asegura que cuando la app se ejecuta congelada con PyInstaller (sys.frozen / sys._MEIPASS),
-    las DLLs empaquetadas (PyAV, libsndfile, SciPy, NumPy, Pygame) se resuelvan de forma segura
-    conservando las referencias de os.add_dll_directory.
-    """
+    """Registra directorios de DLLs internas cuando se ejecuta congelado con PyInstaller."""
     if not getattr(sys, "frozen", False):
         return
     meipass = getattr(sys, "_MEIPASS", None)
@@ -94,7 +126,7 @@ def _configure_frozen_meipass_env() -> None:
         return
     base = Path(meipass)
     try:
-        if base.is_symlink() or not base.exists() or not base.is_dir():
+        if not base.exists() or not base.is_dir() or _is_reparse_dir_or_file(base):
             return
     except OSError:
         return
@@ -103,7 +135,7 @@ def _configure_frozen_meipass_env() -> None:
         for sub in ("", "_soundfile_data", "av.libs", "numpy.libs", "scipy.libs", "pygame"):
             candidate = base / sub if sub else base
             try:
-                if candidate.exists() and candidate.is_dir() and not candidate.is_symlink():
+                if candidate.exists() and candidate.is_dir() and not _is_reparse_dir_or_file(candidate):
                     handle = os.add_dll_directory(str(candidate.resolve()))
                     _DLL_DIR_HANDLES.append(handle)
             except OSError:
@@ -140,6 +172,9 @@ class NoiseSuppressorApp(ctk.CTk):
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
         super().__init__()
+
+        # Rehabilitar el motor si una instancia previa en el mismo proceso ejecutó shutdown_engine()
+        audio_engine._ENGINE_SHUTTING_DOWN = False
 
         self.title("SOUND-OFF — Supresor de Ruido y Reproductor de Audio")
         self._center_window(self.WINDOW_WIDTH, self.WINDOW_HEIGHT)
@@ -195,9 +230,7 @@ class NoiseSuppressorApp(ctk.CTk):
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure((0, 1, 2), weight=1)
 
-        # =====================================================================
         # 1. PANEL SUPERIOR (Carga)
-        # =====================================================================
         self.top_frame = ctk.CTkFrame(self, corner_radius=10)
         self.top_frame.grid(row=0, column=0, padx=18, pady=(16, 8), sticky="nsew")
         self.top_frame.grid_columnconfigure(0, weight=1)
@@ -227,9 +260,7 @@ class NoiseSuppressorApp(ctk.CTk):
         )
         self.lbl_file_info.grid(row=2, column=0, padx=16, pady=(2, 10))
 
-        # =====================================================================
         # 2. PANEL CENTRAL (Limpieza)
-        # =====================================================================
         self.mid_frame = ctk.CTkFrame(self, corner_radius=10)
         self.mid_frame.grid(row=1, column=0, padx=18, pady=8, sticky="nsew")
         self.mid_frame.grid_columnconfigure(0, weight=1)
@@ -261,9 +292,7 @@ class NoiseSuppressorApp(ctk.CTk):
         )
         self.lbl_status.grid(row=2, column=0, padx=16, pady=(2, 12))
 
-        # =====================================================================
         # 3. PANEL INFERIOR (Preescucha y Exportación)
-        # =====================================================================
         self.bot_frame = ctk.CTkFrame(self, corner_radius=10)
         self.bot_frame.grid(row=2, column=0, padx=18, pady=(8, 16), sticky="nsew")
         self.bot_frame.grid_columnconfigure(0, weight=1)
@@ -322,14 +351,8 @@ class NoiseSuppressorApp(ctk.CTk):
         )
         self.btn_export.grid(row=2, column=0, padx=16, pady=(4, 12))
 
-    # =========================================================================
-    # MÁQUINA DE ESTADOS DE LA INTERFAZ
-    # =========================================================================
     def _set_ui_state(self, state: UIState) -> None:
-        """
-        Transiciona los controles de la interfaz entre los 4 estados permitidos:
-        IDLE, FILE_SELECTED, PROCESSING y READY.
-        """
+        """Transiciona los controles entre IDLE, FILE_SELECTED, PROCESSING y READY."""
         if self._is_closing:
             return
 
@@ -396,11 +419,10 @@ class NoiseSuppressorApp(ctk.CTk):
             total_str = format_seconds_mmss(self.duration_sec)
             self.lbl_clock.configure(text=f"00:00 / {total_str}")
 
-    # =========================================================================
-    # MANEJADORES DE EVENTOS Y HILOS SECUNDARIOS
-    # =========================================================================
     def _on_select_file(self) -> None:
         """Abre el selector multiformato de archivos de audio y prepara FILE_SELECTED."""
+        if self.current_state == "PROCESSING":
+            return
         file_path = filedialog.askopenfilename(
             title="Seleccionar grabación de voz",
             filetypes=[
@@ -419,10 +441,10 @@ class NoiseSuppressorApp(ctk.CTk):
         self.select_file_from_path(file_path)
 
     def select_file_from_path(self, file_path: str) -> None:
-        """
-        Configura la ruta del archivo seleccionado deteniendo previamente cualquier
-        reproducción activa y limpiando temporales previos en Windows.
-        """
+        """Configura la ruta del archivo seleccionado deteniendo previamente reproducción y temporales."""
+        if self.current_state == "PROCESSING":
+            return
+
         audio_player.stop()
         audio_engine.cleanup_temp_files()
 
@@ -430,9 +452,9 @@ class NoiseSuppressorApp(ctk.CTk):
         self.temp_file_path = None
         self.duration_sec = 0.0
 
-        file_name = Path(file_path).name
+        safe_name = _sanitize_ui_text(Path(file_path).name, max_len=46)
         self.lbl_file_info.configure(
-            text=f"📄 {file_name} (Duración: pendiente de análisis)",
+            text=f"📄 {safe_name} (Duración: pendiente de análisis)",
             text_color="#E2E8F0",
         )
         self._set_ui_state("FILE_SELECTED")
@@ -461,14 +483,10 @@ class NoiseSuppressorApp(ctk.CTk):
         self._schedule_queue_check()
 
     def _worker_process_audio(self, input_path: str) -> None:
-        """
-        Ejecuta audio_engine.process_audio en segundo plano.
-        PROHIBIDO tocar widgets de Tkinter desde este hilo.
-        Si la ventana se cerró durante el cálculo, limpia los temporales recién creados.
-        """
+        """Ejecuta audio_engine.process_audio en segundo plano con descarte limpio si la ventana cerró."""
         result = audio_engine.process_audio(input_path)
         if self._is_closing:
-            audio_engine.cleanup_temp_files()
+            audio_engine.shutdown_engine()
             return
         self._result_queue.put(result)
 
@@ -500,7 +518,10 @@ class NoiseSuppressorApp(ctk.CTk):
         success = bool(result.get("success", False))
         temp_path = result.get("temp_file_path")
         duration = float(result.get("duration_sec", 0.0))
-        error_msg = result.get("error_msg")
+        error_msg = _sanitize_ui_text(
+            str(result.get("error_msg") or "No se pudo procesar el archivo de audio seleccionado."),
+            max_len=240,
+        )
 
         if not success or not temp_path:
             self.temp_file_path = None
@@ -515,10 +536,7 @@ class NoiseSuppressorApp(ctk.CTk):
                 text_color="#FC8181",
             )
             if os.environ.get("XEEL_SILENT_DIALOGS") != "1":
-                messagebox.showerror(
-                    "Error de Validación / Procesamiento",
-                    error_msg or "No se pudo procesar el archivo de audio seleccionado.",
-                )
+                messagebox.showerror("Error de Validación / Procesamiento", error_msg)
             return
 
         track_loaded = audio_player.load_track(temp_path)
@@ -541,46 +559,39 @@ class NoiseSuppressorApp(ctk.CTk):
         self.temp_file_path = temp_path
         self.duration_sec = duration
 
-        file_name = Path(self.selected_file_path).name if self.selected_file_path else "audio"
+        raw_name = Path(self.selected_file_path).name if self.selected_file_path else "audio"
+        safe_name = _sanitize_ui_text(raw_name, max_len=44)
         dur_str = format_seconds_mmss(self.duration_sec)
         self.lbl_file_info.configure(
-            text=f"📄 {file_name}  •  Duración: {dur_str} ({self.duration_sec:.1f}s)",
+            text=f"📄 {safe_name}  •  Duración: {dur_str} ({self.duration_sec:.1f}s)",
             text_color="#E2E8F0",
         )
         self._set_ui_state("READY")
 
-    # =========================================================================
-    # CONTROLES DE REPRODUCCIÓN Y RELOJ EN VIVO (200ms)
-    # =========================================================================
     def _on_play(self) -> None:
-        """Inicia o reanuda la reproducción."""
         if self.current_state != "READY":
             return
         audio_player.play()
         self._refresh_clock_label()
 
     def _on_pause(self) -> None:
-        """Pausa la reproducción activa."""
         if self.current_state != "READY":
             return
         audio_player.pause()
         self._refresh_clock_label()
 
     def _on_stop(self) -> None:
-        """Detiene la reproducción y reinicia el reloj a 00:00."""
         if self.current_state != "READY":
             return
         audio_player.stop()
         self._refresh_clock_label()
 
     def _schedule_clock_update(self) -> None:
-        """Programa la actualización del reloj cada 200ms usando self.after()."""
         if self._is_closing:
             return
         self._clock_after_id = self.after(self.CLOCK_POLL_MS, self._update_clock_loop)
 
     def _update_clock_loop(self) -> None:
-        """Callback periódico cada 200ms que actualiza el reloj de reproducción."""
         if self._is_closing:
             return
         if self.current_state == "READY":
@@ -588,7 +599,6 @@ class NoiseSuppressorApp(ctk.CTk):
         self._schedule_clock_update()
 
     def _refresh_clock_label(self) -> None:
-        """Consulta audio_player.get_status() y actualiza la etiqueta MM:SS / MM:SS."""
         status = audio_player.get_status()
         current_pos = float(status.get("current_pos_sec", 0.0))
         if self.duration_sec > 0:
@@ -598,9 +608,6 @@ class NoiseSuppressorApp(ctk.CTk):
         tot_str = format_seconds_mmss(self.duration_sec)
         self.lbl_clock.configure(text=f"{cur_str} / {tot_str}")
 
-    # =========================================================================
-    # EXPORTACIÓN DEL ARCHIVO LIMPIO Y CIERRE SEGURO
-    # =========================================================================
     def _on_export_file(self) -> None:
         """Abre el diálogo para guardar el audio limpio en .mp3, .m4a, .wav, .flac u .ogg."""
         if self.current_state != "READY" or not self.temp_file_path:
@@ -612,7 +619,8 @@ class NoiseSuppressorApp(ctk.CTk):
             orig_path = Path(self.selected_file_path)
             if orig_path.suffix.lower() in (".mp3", ".m4a", ".wav", ".flac", ".ogg"):
                 default_ext = orig_path.suffix.lower()
-            default_name = f"{orig_path.stem}_limpio{default_ext}"
+            safe_stem = _sanitize_ui_text(orig_path.stem, max_len=48) or "voz"
+            default_name = f"{safe_stem}_limpio{default_ext}"
 
         dest_path = filedialog.asksaveasfilename(
             title="Guardar Audio Limpio",
@@ -632,10 +640,7 @@ class NoiseSuppressorApp(ctk.CTk):
         self.export_to_path(dest_path)
 
     def export_to_path(self, dest_path: str) -> dict:
-        """
-        Ejecuta la exportación liberando antes el archivo temporal en el reproductor
-        para evitar bloqueos en Windows y mantiene la máquina de estados consistente.
-        """
+        """Ejecuta la exportación liberando antes el archivo temporal en el reproductor."""
         if not self.temp_file_path:
             return {"success": False, "saved_path": None, "error_msg": "No hay audio limpio disponible."}
 
@@ -655,34 +660,31 @@ class NoiseSuppressorApp(ctk.CTk):
                 self._set_ui_state("FILE_SELECTED")
                 self.progress_bar.set(1.0)
 
+            safe_saved_name = _sanitize_ui_text(Path(saved_path).name, max_len=48)
             self.lbl_status.configure(
-                text=f"¡Guardado exitosamente en {Path(saved_path).name}!",
+                text=f"¡Guardado exitosamente en {safe_saved_name}!",
                 text_color="#48BB78",
             )
             if os.environ.get("XEEL_SILENT_DIALOGS") != "1":
+                safe_full_path = _sanitize_ui_text(saved_path, max_len=240)
                 messagebox.showinfo(
                     "Exportación Exitosa",
-                    f"El archivo de audio limpio se guardó correctamente en:\n{saved_path}",
+                    f"El archivo de audio limpio se guardó correctamente en:\n{safe_full_path}",
                 )
         else:
-            # Si falló la exportación y el temporal sigue disponible, recargarlo en el reproductor
             if Path(previous_temp).exists():
                 audio_player.load_track(previous_temp)
-            err = export_res.get("error_msg") or "Error desconocido al guardar el archivo."
+            err = _sanitize_ui_text(
+                str(export_res.get("error_msg") or "Error desconocido al guardar el archivo."),
+                max_len=240,
+            )
             if os.environ.get("XEEL_SILENT_DIALOGS") != "1":
                 messagebox.showerror("Error al Exportar", err)
 
         return export_res
 
     def _on_close(self) -> None:
-        """
-        Protocolo de cierre seguro (WM_DELETE_WINDOW):
-        1. Marca cierre activo para descartar hilos pendientes.
-        2. Cancela loops self.after activos.
-        3. Detiene y descarga el reproductor (audio_player.stop()).
-        4. Limpia todos los archivos temporales propios (audio_engine.cleanup_temp_files()).
-        5. Destruye la ventana (self.destroy()).
-        """
+        """Protocolo de cierre cooperativo seguro (WM_DELETE_WINDOW)."""
         self._is_closing = True
 
         if self._icon_after_id is not None:
@@ -710,7 +712,7 @@ class NoiseSuppressorApp(ctk.CTk):
             audio_player.stop()
         finally:
             try:
-                audio_engine.cleanup_temp_files()
+                audio_engine.shutdown_engine()
             finally:
                 self.destroy()
 

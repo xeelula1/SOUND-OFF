@@ -1,5 +1,5 @@
 """
-Suite Integral de Pruebas Unitarias, Seguridad, Regresión e Integración GUI — XEEL V4.
+Suite Integral de Pruebas Unitarias, Seguridad MAX-TAC, Regresión e Integración GUI — XEEL V4.
 
 Ejecución oficial:
     .\\.venv\\Scripts\\python.exe -m unittest test_suite.py -v
@@ -26,6 +26,7 @@ import soundfile as sf  # noqa: E402
 
 import audio_engine  # noqa: E402
 import audio_player  # noqa: E402
+import build_app  # noqa: E402
 import ui_app  # noqa: E402
 
 
@@ -64,6 +65,7 @@ class TestAudioEngineAndSecurity(unittest.TestCase):
     """Pruebas del motor espectral, matriz 5x5, alta resolución y blindaje de seguridad."""
 
     def setUp(self) -> None:
+        audio_engine._ENGINE_SHUTTING_DOWN = False
         self.work_dir = Path(tempfile.mkdtemp(prefix="xeel_unittest_"))
 
     def tearDown(self) -> None:
@@ -104,13 +106,11 @@ class TestAudioEngineAndSecurity(unittest.TestCase):
         res_96k = audio_engine.process_audio(str(wav_96k))
         self.assertTrue(res_96k["success"], msg=res_96k)
 
-        # Al exportar a WAV debe conservar los 96 kHz originales gracias al maestro sin pérdida
         out_wav_96k = self.work_dir / "clean_96k.wav"
         exp_wav = audio_engine.export_clean_audio(str(res_96k["temp_file_path"]), str(out_wav_96k))
         self.assertTrue(exp_wav["success"], msg=exp_wav)
         self.assertEqual(sf.info(str(out_wav_96k)).samplerate, 96000)
 
-        # Grabación de 4 canales a 96 kHz exportada a MP3 y M4A
         wav_4ch = self.work_dir / "field_4ch_96k.wav"
         _create_sample_file(wav_4ch, sr=96000, channels=4, duration=0.6)
         res_4ch = audio_engine.process_audio(str(wav_4ch))
@@ -138,7 +138,6 @@ class TestAudioEngineAndSecurity(unittest.TestCase):
             self.assertFalse(res["success"], msg=f"Políglota {name} no fue bloqueado")
             self.assertNotIn("Temp", res["error_msg"] or "")
 
-        # WAV renombrado a .mp3 y a .m4a
         valid_wav = self.work_dir / "legit.wav"
         _create_sample_file(valid_wav, sr=44100, channels=1, duration=0.5)
         fake_mp3 = self.work_dir / "spoofed.mp3"
@@ -150,18 +149,19 @@ class TestAudioEngineAndSecurity(unittest.TestCase):
         self.assertFalse(audio_engine.process_audio(str(fake_m4a))["success"])
 
     def test_04_rejects_video_stream_inside_m4a(self) -> None:
-        """Rechaza un contenedor MP4 con video real (mpeg4) renombrado a .m4a."""
+        """Rechaza contenedores MP4 con video real (incluso mjpeg multipic) renombrados a .m4a."""
         fake_video_m4a = self.work_dir / "video_disguised.m4a"
         with av.open(str(fake_video_m4a), mode="w", format="mp4") as container:
-            vstream = container.add_stream("mpeg4", rate=15)
+            vstream = container.add_stream("mjpeg", rate=15)
             vstream.width = 64
             vstream.height = 64
-            vstream.pix_fmt = "yuv420p"
+            vstream.pix_fmt = "yuvj420p"
             astream = container.add_stream("aac", rate=44100, layout="mono")
 
-            vframe = av.VideoFrame(64, 64, "yuv420p")
-            for pkt in vstream.encode(vframe):
-                container.mux(pkt)
+            for _ in range(3):
+                vframe = av.VideoFrame(64, 64, "yuvj420p")
+                for pkt in vstream.encode(vframe):
+                    container.mux(pkt)
             for pkt in vstream.encode(None):
                 container.mux(pkt)
 
@@ -181,20 +181,19 @@ class TestAudioEngineAndSecurity(unittest.TestCase):
         wav_in = self.work_dir / "voice.wav"
         _create_sample_file(wav_in)
 
-        # Temporal ajeno simulado en %TEMP%
-        foreign_tmp = Path(tempfile.gettempdir()) / "xeel_clean_foreign_instance_keep.tmp"
-        foreign_tmp.write_text("NO_BORRAR", encoding="utf-8")
+        fd_foreign, foreign_tmp_str = tempfile.mkstemp(prefix="xeel_clean_foreign_", suffix=".tmp")
+        with os.fdopen(fd_foreign, "w", encoding="utf-8") as fh:
+            fh.write("NO_BORRAR")
+        foreign_tmp = Path(foreign_tmp_str)
         try:
             res = audio_engine.process_audio(str(wav_in))
             self.assertTrue(res["success"])
             temp_mp3 = str(res["temp_file_path"])
 
-            # Nombres reservados de Windows bloqueados en exportación
-            for reserved in ("CON.mp3", "NUL.wav", "AUX.flac", "COM1.ogg", "LPT1.m4a"):
+            for reserved in ("CON.mp3", "NUL.wav", "AUX.flac", "COM1.ogg", "LPT1.m4a", "CON:ads.mp3"):
                 exp_bad = audio_engine.export_clean_audio(temp_mp3, str(self.work_dir / reserved))
                 self.assertFalse(exp_bad["success"], msg=f"No bloqueó {reserved}")
 
-            # Enlace simbólico simulado bloqueado en entrada y exportación
             with mock.patch.object(Path, "is_symlink", return_value=True):
                 self.assertFalse(audio_engine.process_audio(str(wav_in))["success"])
                 self.assertFalse(
@@ -224,11 +223,65 @@ class TestAudioEngineAndSecurity(unittest.TestCase):
 
         self.assertEqual(existing_dest.read_bytes(), original_bytes)
 
+    def test_10_max_tac_hardening_regressions(self) -> None:
+        """Verifica controles MAX-TAC: UNC, ADS, BiDi, Junctions, coprime resample, SHA-256 y TSA HTTPS."""
+        # 1. Bloqueo de rutas UNC, flujos NTFS ADS y controles BiDi (RLO U+202E)
+        self.assertFalse(audio_engine.process_audio(r"\\192.0.2.10\share\audio.mp3")["success"])
+        self.assertFalse(audio_engine.process_audio(str(self.work_dir / "doc.txt:oculto.mp3"))["success"])
+        self.assertFalse(audio_engine.process_audio(str(self.work_dir / "voz_\u202e3pm.exe.mp3"))["success"])
+
+        # 2. Bloqueo de NTFS Junction simulada (FILE_ATTRIBUTE_REPARSE_POINT = 0x400 cuando is_symlink=False)
+        wav_coprime = self.work_dir / "coprime_44101.wav"
+        _create_sample_file(wav_coprime, sr=44101, channels=1, duration=0.5)
+        fake_stat = mock.MagicMock(st_reparse_tag=0xA0000003, st_file_attributes=0x410)
+        with mock.patch("audio_engine.os.lstat", return_value=fake_stat):
+            self.assertFalse(audio_engine.process_audio(str(wav_coprime))["success"])
+
+        # 3. Frecuencia coprima 44101 Hz procesada vía Fraction.limit_denominator (sin explosión FFT)
+        res_cp = audio_engine.process_audio(str(wav_coprime))
+        self.assertTrue(res_cp["success"], msg=res_cp)
+
+        # 4. Detección de adulteración SHA-256 en el archivo temporal antes de exportar
+        temp_mp3_path = Path(str(res_cp["temp_file_path"]))
+        temp_mp3_path.write_bytes(temp_mp3_path.read_bytes() + b"\x00TAMPER")
+        exp_tampered = audio_engine.export_clean_audio(str(temp_mp3_path), str(self.work_dir / "tampered_out.wav"))
+        self.assertFalse(exp_tampered["success"])
+        self.assertIn("modificado", (exp_tampered["error_msg"] or "").lower())
+
+        # 5. Validación estricta HTTPS y anti-inyección en XEEL_SIGN_TIMESTAMP_URL
+        self.assertEqual(
+            build_app.validate_timestamp_https_url("https://timestamp.digicert.com"),
+            "https://timestamp.digicert.com",
+        )
+        for bad_url in (
+            "http://timestamp.digicert.com",
+            "-f malicious.pfx",
+            "/ac extra",
+            "https://127.0.0.1/tsa",
+            "https://evil.example.com/tsa",
+        ):
+            with self.assertRaises(ValueError):
+                build_app.validate_timestamp_https_url(bad_url)
+
+        # 6. Acceso directo .lnk parametrizado con comillas simples en el nombre (anti-CMDi PowerShell)
+        tricky_dir = self.work_dir / "O'Connor_Audio"
+        tricky_dir.mkdir()
+        tricky_lnk = tricky_dir / "SOUND'OFF.lnk"
+        created_lnk = build_app.update_local_pythonw_shortcut(custom_dest=tricky_lnk)
+        if created_lnk is not None:
+            self.assertTrue(created_lnk.exists())
+
+        # 7. Sanitización de texto UI ante controles BiDi
+        sanitized = ui_app._sanitize_ui_text("demo\u202e_spoof\nfile.mp3")
+        self.assertNotIn("\u202e", sanitized)
+        self.assertNotIn("\n", sanitized)
+
 
 class TestAudioPlayerAndUIIntegration(unittest.TestCase):
     """Pruebas de integración entre audio_engine, audio_player y NoiseSuppressorApp (GUI)."""
 
     def setUp(self) -> None:
+        audio_engine._ENGINE_SHUTTING_DOWN = False
         self.work_dir = Path(tempfile.mkdtemp(prefix="xeel_ui_test_"))
 
     def tearDown(self) -> None:
@@ -243,7 +296,7 @@ class TestAudioPlayerAndUIIntegration(unittest.TestCase):
 
         self.assertTrue(audio_player.load_track(str(mp3_file)))
         audio_player.play()
-        audio_player.play()  # Idempotente
+        audio_player.play()
         time.sleep(0.15)
         audio_player.pause()
         status_paused = audio_player.get_status()
@@ -255,7 +308,6 @@ class TestAudioPlayerAndUIIntegration(unittest.TestCase):
         self.assertFalse(status_stopped["is_playing"])
         self.assertEqual(status_stopped["current_pos_sec"], 0.0)
 
-        # En Windows, si el descriptor no se liberó con unload(), unlink() lanzaría PermissionError
         mp3_file.unlink()
         self.assertFalse(mp3_file.exists())
 
@@ -273,7 +325,6 @@ class TestAudioPlayerAndUIIntegration(unittest.TestCase):
             app._on_clean_audio()
             self.assertEqual(app.current_state, "PROCESSING")
 
-            # Bombear eventos de Tkinter hasta que el worker secundario termine
             deadline = time.monotonic() + 15.0
             while app.current_state == "PROCESSING" and time.monotonic() < deadline:
                 app.update()
@@ -282,12 +333,10 @@ class TestAudioPlayerAndUIIntegration(unittest.TestCase):
             self.assertEqual(app.current_state, "READY")
             self.assertIsNotNone(app.temp_file_path)
 
-            # Probar controles de reproducción en la GUI
             app._on_play()
             app._on_pause()
             app._on_stop()
 
-            # Exportar a MP3 y luego re-exportar sobre EL MISMO MP3 (regresión del bug SameFile)
             saved_mp3 = self.work_dir / "memo_limpio.mp3"
             exp1 = app.export_to_path(str(saved_mp3))
             self.assertTrue(exp1["success"], msg=exp1)
@@ -296,7 +345,6 @@ class TestAudioPlayerAndUIIntegration(unittest.TestCase):
             exp2 = app.export_to_path(str(saved_mp3))
             self.assertTrue(exp2["success"], msg=exp2)
 
-            # Exportar también a WAV desde la pista cargada
             saved_wav = self.work_dir / "memo_limpio.wav"
             exp3 = app.export_to_path(str(saved_wav))
             self.assertTrue(exp3["success"], msg=exp3)
@@ -307,9 +355,9 @@ class TestAudioPlayerAndUIIntegration(unittest.TestCase):
                 app._on_close()
 
     def test_09_chunked_long_audio_and_pythonw_noconsole_execution(self) -> None:
-        """Verifica audios >600k muestras (bucle tqdm por bloques) y ejecución real bajo pythonw.exe sin consola."""
+        """Verifica audios >600k muestras y ejecución real bajo pythonw.exe -E -s sin consola."""
         long_wav = self.work_dir / "long_15s.wav"
-        _create_sample_file(long_wav, sr=44100, channels=1, duration=15.0)  # 661,500 muestras > _CHUNK_SIZE
+        _create_sample_file(long_wav, sr=44100, channels=1, duration=15.0)
 
         res = audio_engine.process_audio(str(long_wav))
         self.assertTrue(res["success"], msg=res)
@@ -328,8 +376,8 @@ class TestAudioPlayerAndUIIntegration(unittest.TestCase):
                 "app.mainloop()\n",
                 encoding="utf-8",
             )
-            proc = subprocess.run([str(pythonw), str(smoke_script)], timeout=20, check=False)
-            self.assertEqual(proc.returncode, 0, "Fallo al ejecutar la GUI bajo pythonw.exe sin consola")
+            proc = subprocess.run([str(pythonw), "-E", "-s", str(smoke_script)], timeout=20, check=False)
+            self.assertEqual(proc.returncode, 0, "Fallo al ejecutar la GUI bajo pythonw.exe -E -s sin consola")
 
 
 if __name__ == "__main__":

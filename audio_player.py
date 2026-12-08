@@ -1,24 +1,24 @@
 """
-Módulo 2 (audio_player.py): Controlador de Reproducción — Arquitectura XEEL V4.
+Módulo 2 (audio_player.py): Controlador de Reproducción — Arquitectura XEEL V4 (MAX-TAC Hardened).
 
 Responsabilidad:
-- Cargar el archivo temporal .mp3 generado por el Módulo 1 (audio_engine.py) rechazando enlaces simbólicos.
+- Cargar el archivo temporal .mp3 generado por el Módulo 1 rechazando enlaces simbólicos,
+  NTFS Directory Junctions, rutas UNC y flujos ADS.
 - Controlar la reproducción (Play, Pause, Stop) en segundo plano sin bloquear la UI,
   evitando reinicios bruscos o pausas fantasma tras finalizar naturalmente una pista.
 - Exponer el estado actual de reproducción y posición en segundos.
-- Liberar descriptores de archivo en Windows (unload) al detener o cambiar de pista
-  para permitir la limpieza garantizada de archivos temporales.
+- Liberar descriptores de archivo en Windows (unload) al detener o cambiar de pista.
 """
 
 from __future__ import annotations
 
 import atexit
 import os
+import stat
 import threading
 from pathlib import Path
 from typing import TypedDict
 
-# Ocultar el mensaje de bienvenida en consola de pygame
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 
 import pygame  # noqa: E402
@@ -40,12 +40,27 @@ _is_paused: bool = False
 _paused_pos_sec: float = 0.0
 
 
+def _is_reparse_or_unsafe(path_obj: Path) -> bool:
+    """Detecta symlinks y NTFS junctions en el archivo o sus directorios ancestros."""
+    try:
+        for candidate in (path_obj, *path_obj.parents):
+            if candidate.is_symlink():
+                return True
+            if hasattr(candidate, "is_junction") and candidate.is_junction():
+                return True
+            if candidate.exists():
+                st = os.lstat(candidate)
+                if getattr(st, "st_reparse_tag", 0) != 0:
+                    return True
+                if getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+                    return True
+        return False
+    except OSError:
+        return True
+
+
 def _ensure_mixer_initialized() -> bool:
-    """
-    Inicializa pygame.mixer de forma perezosa y segura.
-    Si el sistema no dispone de hardware de salida de audio activo, utiliza
-    el driver dummy de SDL como respaldo para evitar cierres inesperados.
-    """
+    """Inicializa pygame.mixer de forma perezosa con fallback dummy si no hay hardware activo."""
     try:
         if pygame.mixer.get_init() is not None:
             return True
@@ -63,13 +78,19 @@ def _ensure_mixer_initialized() -> bool:
 
 
 def _validate_playable_mp3(file_path: str) -> bool:
-    """Verifica que el archivo exista, no sea enlace simbólico y sea un contenedor MP3 válido."""
+    """Verifica que el archivo sea local, sin reparse points/ADS y contenedor MP3 válido."""
     if not isinstance(file_path, str) or not file_path.strip() or "\x00" in file_path:
+        return False
+    stripped = file_path.strip()
+    if stripped.startswith("\\\\") or stripped.startswith("//"):
         return False
 
     path_obj = Path(file_path)
+    if ":" in path_obj.name:
+        return False
+
     try:
-        if path_obj.is_symlink() or not path_obj.exists() or not path_obj.is_file():
+        if _is_reparse_or_unsafe(path_obj) or not path_obj.exists() or not path_obj.is_file():
             return False
         if path_obj.suffix.lower() != ".mp3":
             return False
@@ -82,15 +103,7 @@ def _validate_playable_mp3(file_path: str) -> bool:
 
 
 def load_track(file_path: str) -> bool:
-    """
-    Carga un archivo .mp3 en el reproductor liberando cualquier pista previa.
-
-    Args:
-        file_path: Ruta local del archivo .mp3 a reproducir.
-
-    Returns:
-        bool: True si el archivo fue validado y cargado correctamente, False en caso contrario.
-    """
+    """Carga un archivo .mp3 en el reproductor liberando cualquier pista previa."""
     global _loaded_track, _is_loaded_in_mixer, _is_playing, _is_paused, _paused_pos_sec
 
     with _PLAYER_LOCK:
@@ -125,10 +138,7 @@ def load_track(file_path: str) -> bool:
 
 
 def play() -> None:
-    """
-    Inicia la reproducción de la pista cargada o la reanuda si se encontraba en pausa.
-    Es idempotente si la pista ya se está reproduciendo activamente.
-    """
+    """Inicia o reanuda la reproducción de forma idempotente."""
     global _is_loaded_in_mixer, _is_playing, _is_paused, _paused_pos_sec
 
     with _PLAYER_LOCK:
@@ -152,7 +162,7 @@ def play() -> None:
 
             if not _is_loaded_in_mixer:
                 track_obj = Path(_loaded_track)
-                if track_obj.is_symlink() or not track_obj.exists() or not track_obj.is_file():
+                if _is_reparse_or_unsafe(track_obj) or not track_obj.exists() or not track_obj.is_file():
                     return
                 pygame.mixer.music.load(_loaded_track)
                 _is_loaded_in_mixer = True
@@ -167,10 +177,7 @@ def play() -> None:
 
 
 def pause() -> None:
-    """
-    Pausa la reproducción activa conservando la posición actual en segundos,
-    verificando primero que la pista siga realmente en reproducción en el mixer.
-    """
+    """Pausa la reproducción activa conservando la posición actual en segundos."""
     global _is_playing, _is_paused, _paused_pos_sec
 
     with _PLAYER_LOCK:
@@ -198,10 +205,7 @@ def pause() -> None:
 
 
 def stop() -> None:
-    """
-    Detiene la reproducción, reinicia la posición a 0.0s y libera el descriptor
-    del archivo en Windows (unload) para permitir el borrado de archivos temporales.
-    """
+    """Detiene la reproducción, reinicia posición a 0.0s y libera el descriptor (unload)."""
     global _is_loaded_in_mixer, _is_playing, _is_paused, _paused_pos_sec
 
     with _PLAYER_LOCK:
@@ -223,16 +227,7 @@ def stop() -> None:
 
 
 def get_status() -> dict:
-    """
-    Obtiene el estado actual del reproductor y su posición en segundos.
-
-    Returns:
-        dict (PlayerStatusDTO):
-            {
-                "is_playing": bool,
-                "current_pos_sec": float
-            }
-    """
+    """Obtiene el estado actual del reproductor y su posición en segundos."""
     global _is_playing, _is_paused, _paused_pos_sec
 
     with _PLAYER_LOCK:
