@@ -1,4 +1,4 @@
-# Dependencias Congeladas — Arquitectura XEEL V4
+# Dependencias Congeladas — Arquitectura XEEL V4 (MAX-TAC Hardened)
 # Módulo 1 (audio_engine.py)
 noisereduce==3.0.3
 soundfile==0.14.0
@@ -15,5 +15,6 @@ pygame==2.6.1
 customtkinter==6.0.0
 darkdetect==0.8.0
 
-# Módulo 4 (build_app.py - Empaquetado .exe)
+# Módulo 4 (build_app.py - Iconos .ico y Empaquetado .exe)
+pillow==13.0.0
 pyinstaller==6.22.3

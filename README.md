@@ -29,8 +29,8 @@ Aplicación de escritorio **100 % local en Windows** para limpieza espectral de 
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 
-# 2. Instalar dependencias congeladas (+ Pillow opcional para regenerar icono .ico)
-pip install -r requirements.txt pillow
+# 2. Instalar dependencias verificadas por hash SHA-256 (o requirements.txt)
+pip install --require-hashes --only-binary :all: -r requirements.lock
 
 # 3. Generar icono .ico y acceso directo local sin consola
 .\.venv\Scripts\python.exe -c "import build_app; build_app.ensure_app_icon_ico(); build_app.update_local_pythonw_shortcut()"

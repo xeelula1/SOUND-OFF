@@ -1,7 +1,11 @@
 # -*- mode: python ; coding: utf-8 -*-
-from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_dynamic_libs
+from pathlib import Path
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules
 
 datas = []
+if Path('assets/app_icon.ico').exists():
+    datas.append(('assets/app_icon.ico', 'assets'))
+
 binaries = []
 hiddenimports = [
     'noisereduce',
@@ -13,17 +17,20 @@ hiddenimports = [
     'scipy.ndimage',
     'darkdetect',
     'cffi',
+    'soundfile',
     'audio_engine',
     'audio_player',
 ]
+datas += collect_data_files('customtkinter')
+datas += collect_data_files('_soundfile_data')
 datas += collect_data_files('pygame')
+binaries += collect_dynamic_libs('_soundfile_data')
+binaries += collect_dynamic_libs('soundfile')
+binaries += collect_dynamic_libs('av')
 binaries += collect_dynamic_libs('pygame')
-for pkg in ('customtkinter', '_soundfile_data', 'soundfile', 'av'):
-    tmp_ret = collect_all(pkg)
-    datas += tmp_ret[0]
-    binaries += tmp_ret[1]
-    hiddenimports += tmp_ret[2]
+hiddenimports += collect_submodules('av')
 
+icon_arg = 'assets/app_icon.ico' if Path('assets/app_icon.ico').exists() else None
 
 a = Analysis(
     ['ui_app.py'],
@@ -51,12 +58,14 @@ exe = EXE(
     strip=False,
     upx=False,
     console=False,
-    disable_windowed_traceback=False,
+    disable_windowed_traceback=True,
     argv_emulation=False,
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon='assets/app_icon.ico',
+    uac_admin=False,
+    uac_uiaccess=False,
+    icon=icon_arg,
 )
 coll = COLLECT(
     exe,

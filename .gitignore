@@ -5,20 +5,31 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# Artefactos de compilación y accesos directos locales de Windows
+# Artefactos de compilación, ejecutables y accesos directos locales de Windows
 build/
 dist/
 *.lnk
+*.exe
+*.msi
+*.dmp
 
-# Variables de entorno, secretos y bases de datos (Zero-Leak XEEL V4)
+# Variables de entorno, secretos, llaves privadas y bases de datos (Zero-Leak XEEL V4)
 .env
 .env.*
+*.env
+!.env.example
+.pypirc
 *.db
 *.sqlite
 *.sqlite3
 *.pfx
 *.p12
 *.key
+*.pem
+*.cer
+*.crt
+*.der
+*.kdbx
 
 # Temporales de audio y exportación
 xeel_clean_*
